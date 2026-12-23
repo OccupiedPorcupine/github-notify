@@ -123,5 +123,77 @@ class FailedSends(WorkerCase):
         self.assertEqual(len(self.sender.sent), 1)
 
 
+IDENTITY = github.Identity("me", frozenset({"notifications", "repo"}), 5000)
+
+
+class RejectedToken(WorkerCase):
+    async def run_worker(self, probe, poll=None) -> list[float]:
+        """Run until `probe` and `poll` are exhausted. Returns the sleeps."""
+        stop = asyncio.Event()
+        sleeps: list[float] = []
+
+        def feed(outcomes):
+            queue = list(outcomes)
+
+            async def call(**kwargs):
+                outcome = queue.pop(0)
+                if not queue:
+                    stop.set()
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+            return call
+
+        async def sleep(seconds, _stop):
+            sleeps.append(seconds)
+
+        self.worker.client.probe = (
+            feed(probe) if poll is None else mock.AsyncMock(side_effect=probe)
+        )
+        if poll is not None:
+            self.worker.client.poll_notifications = feed(poll)
+        with mock.patch.object(main, "_sleep_or_stop", sleep):
+            await self.worker.run(stop)
+        return sleeps
+
+    def last_error(self):
+        return self.db.get_state("work")["last_error"]
+
+    async def test_startup_rejection_alerts_once_and_keeps_retrying(self) -> None:
+        sleeps = await self.run_worker([github.AuthError("401 <bad>")] * 3)
+        self.assertEqual(sleeps, [main.FATAL_RETRY_SECONDS] * 3)
+        self.assertEqual(len(self.sender.sent), 1)
+        self.assertIn("401 &lt;bad&gt;", self.sender.sent[0])
+        self.assertEqual(self.last_error(), "401 <bad>")
+
+    async def test_recovers_without_restart_and_clears_error(self) -> None:
+        await self.run_worker(
+            [github.SSOError("sso", "https://authorize"), IDENTITY], [batch()]
+        )
+        self.assertIn("https://authorize", self.sender.sent[0])
+        self.assertIsNone(self.last_error())
+
+    async def test_rejection_while_running_alerts_once(self) -> None:
+        await self.run_worker([IDENTITY], [batch()] + [github.AuthError("401")] * 3)
+        self.assertEqual(len(self.sender.sent), 1)
+        self.assertEqual(self.last_error(), "401")
+
+    async def test_alert_retried_when_telegram_is_down(self) -> None:
+        self.sender.error = telegram.TelegramError("down")
+        await self.worker.report_fatal(github.AuthError("401"))
+        self.sender.error = None
+        await self.worker.report_fatal(github.AuthError("401"))
+        await self.worker.report_fatal(github.AuthError("401"))
+        self.assertEqual((self.sender.attempts, len(self.sender.sent)), (2, 1))
+
+    async def test_rate_limit_during_probe_is_not_fatal(self) -> None:
+        sleeps = await self.run_worker(
+            [github.RateLimited("slow down", 42.0), IDENTITY], [batch()]
+        )
+        self.assertEqual(sleeps[0], 42.0)
+        self.assertEqual(self.sender.sent, [])
+
+
 if __name__ == "__main__":
     unittest.main()
