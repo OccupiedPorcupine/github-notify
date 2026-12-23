@@ -243,7 +243,7 @@ class AccountWorker:
 
             self.backoff = 5.0
             self._alerted_fatal = None
-            cursor = await self.handle_result(result, cursor)
+            cursor, failed = await self.handle_result(result, cursor)
 
             # A 304 logs nothing, so a healthy quiet stretch and a wedged poller
             # look identical in the log. Say something occasionally.
@@ -255,7 +255,9 @@ class AccountWorker:
                     extra={"account": self.account.name, "cursor_ts": cursor},
                 )
                 self._last_status_log = utcnow()
-            last_modified = result.last_modified
+            # After a failure the next poll must be unconditional: a 304 would hide
+            # the very notifications that still need delivering.
+            last_modified = None if failed else result.last_modified
             self.db.update_state(
                 self.account.name,
                 last_modified=last_modified or "",
@@ -275,16 +277,21 @@ class AccountWorker:
 
             await _sleep_or_stop(float(result.poll_interval), stop)
 
-    async def handle_result(self, result: github.PollResult, cursor: str) -> str:
+    async def handle_result(
+        self, result: github.PollResult, cursor: str
+    ) -> tuple[str, int]:
+        """Deliver a batch. Returns the next cursor and how many need a retry."""
         if result.not_modified:
             log.debug("304 not modified", extra={"account": self.account.name})
-            return cursor
+            return cursor, 0
 
         sent = 0
         failed = 0
         duplicates = 0
         dropped: Counter[str] = Counter()
-        newest = parse_iso(cursor)
+        previous = parse_iso(cursor)
+        newest = previous
+        oldest_failed = None
 
         for note in result.notifications:
             updated = parse_iso(note.updated_at)
@@ -316,6 +323,8 @@ class AccountWorker:
                 sent += 1
             elif outcome == "failed":
                 failed += 1
+                if updated and (oldest_failed is None or updated < oldest_failed):
+                    oldest_failed = updated
             else:
                 dropped[outcome] += 1
 
@@ -333,7 +342,14 @@ class AccountWorker:
         )
 
         # §9 clock skew: the cursor comes from GitHub's timestamps, not ours.
-        return iso(newest) if newest else cursor
+        if failed:
+            # Stop just short of the oldest failure so the next poll returns it
+            # again. `seen` stops the ones that did send from repeating.
+            if oldest_failed is None:
+                return cursor, failed
+            held = oldest_failed - timedelta(seconds=1)
+            return iso(max(held, previous) if previous else held), failed
+        return (iso(newest) if newest else cursor), 0
 
     async def deliver(self, note: github.Notification) -> str:
         """Enrich → format → send one notification. Returns an outcome label."""
@@ -382,7 +398,7 @@ class AccountWorker:
                 },
             )
             self.db.mark_seen(self.account.name, note.thread_id, note.dedupe_key)
-            return "failed"
+            return "rejected"
         except telegram.TelegramError as exc:
             log.warning(
                 "send failed, will retry next poll",
