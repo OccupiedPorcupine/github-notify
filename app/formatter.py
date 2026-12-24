@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import prefix as prefix_mod
 from . import summary as summary_mod
 from .config import Account, Behaviour
-from .enrich import Enriched
+from .enrich import CI_UNKNOWN, Enriched, ci_title_outcome
 from .format import TELEGRAM_MAX_CHARS, escape_html
 from .github import Notification
 
@@ -71,6 +71,11 @@ def _state_chip(note: Notification, enriched: Enriched) -> str:
             return "closed"
     elif note.subject_type == "Issue" and enriched.state == "closed":
         return f"closed as {enriched.state_reason}" if enriched.state_reason else "closed"
+    elif note.subject_type == "CheckSuite":
+        # The title normally states the outcome already.
+        conclusion = enriched.ci_conclusion
+        if conclusion not in (None, CI_UNKNOWN, ci_title_outcome(note.subject_title)):
+            return conclusion.replace("_", " ")
     return ""
 
 
@@ -97,6 +102,7 @@ def build_message(
     enriched: Enriched,
     *,
     now: datetime | None = None,
+    earlier_updates: int = 0,
 ) -> tuple[str, str]:
     """Return (html_message, prefix_tier). Tier is returned so it can be logged."""
     resolved = prefix_mod.resolve(
@@ -140,6 +146,9 @@ def build_message(
     if event and abs(now - event) > EVENT_TIME_GAP:
         local = event.astimezone(_tz(behaviour))
         footer += f" · event {local:%H:%M}"
+    if earlier_updates:
+        plural = "s" if earlier_updates != 1 else ""
+        footer += f" · +{earlier_updates} earlier update{plural}"
     lines.append(f"<i>{escape_html(footer)}</i>")
 
     message = "\n".join(lines)

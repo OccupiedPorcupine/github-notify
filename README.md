@@ -7,11 +7,6 @@ a minute.
 It is a push channel, not an inbox manager. It never marks anything as read, so
 your GitHub notification inbox stays fully usable in parallel.
 
-> **Status: build step 1 of 6.** The poller, state, filtering and the Telegram
-> command listener work. Message formatting and forwarding are not wired up yet:
-> notifications are currently logged as `would_send` records rather than
-> delivered. See [Build order](#build-order).
-
 ## Why polling, not webhooks
 
 Webhooks need repo or org admin rights and a publicly reachable endpoint. On a
@@ -28,11 +23,11 @@ Filter      drop by reason, drop muted repos, drop self-authored
    ↓
 Dedupe      SQLite, keyed on (thread_id, latest_comment_id)
    ↓
-Enricher    fetch the triggering comment and issue body        [not yet built]
+Enricher    fetch the triggering comment and issue body
    ↓
-Formatter   build the HTML message, resolve prefix, truncate   [not yet built]
+Formatter   build the HTML message, resolve prefix, truncate
    ↓
-Sender      outbox, 429 backoff, per-chat rate limit           [not yet built]
+Sender      deliver to Telegram; failures are retried on the next poll
 ```
 
 Single async process. SQLite for state. No broker.
@@ -51,6 +46,7 @@ A few details that matter in practice:
   it is delivered.
 - **A rejected token is announced.** You get one Telegram alert, `/status` shows
   the error, and the bot retries every 15 minutes.
+- **Token expiry is announced ahead of time**, 7 days and 1 day before.
 
 ## Setup
 
@@ -98,7 +94,7 @@ docker compose exec github-notify python -m app.ping
 |---|---|
 | `/repos` | Which repos are feeding the bot, and how many would forward |
 | `/scope` | Effective filters — reasons on/off, allow/block, prefix tiers |
-| `/status` | Last poll, cursor, errors, events seen today |
+| `/status` | Last poll, cursor, errors, events seen today, token expiry |
 | `/help` | The above |
 
 Same views from a shell, with more detail:
@@ -131,16 +127,12 @@ a single repo via `repos.allow` first if you want it.
 - Tokens live in `.env`, mode `600`, never in the config or in git.
 - Outbound HTTPS only. Nothing listens.
 
-## Build order
+## Tests
 
-0. ~~Preflight the token against the work org~~ (folded into the startup probe)
-1. ~~Poller, SQLite state, log-only~~ ✅
-2. Filter and dedupe verified against a real stream for a day, drop
-   self-authored events
-3. Formatter for `Issue` and `PullRequest`, start sending
-4. Outbox, retries, rate limiting
-5. Remaining subject types
-6. Multi-account, config reload
+```bash
+pip install -r requirements.txt
+python -m unittest
+```
 
 ## Notes
 

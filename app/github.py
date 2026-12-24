@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -12,6 +13,8 @@ import httpx
 log = logging.getLogger("github")
 
 API_VERSION = "2022-11-28"
+# 500 notifications. Past that, a flood is not worth relaying in full.
+MAX_PAGES = 10
 USER_AGENT = "github-notify/0.1 (+homelab)"
 
 # Scopes a classic PAT needs. `repo` is only required to read private issue and
@@ -125,6 +128,8 @@ class Identity:
 class GitHubClient:
     def __init__(self, api_base: str, token: str, *, timeout: float = 30.0) -> None:
         self.api_base = api_base.rstrip("/")
+        # From GitHub's response headers. None until known, or if it never expires.
+        self.token_expires_at: datetime | None = None
         self._client = httpx.AsyncClient(
             timeout=timeout,
             headers={
@@ -192,6 +197,13 @@ class GitHubClient:
 
         raise GitHubError(f"GitHub returned {status}: {(response.text or '')[:300]}")
 
+    def _note_expiry(self, response: httpx.Response) -> None:
+        expiry = _parse_expiry(
+            response.headers.get("GitHub-Authentication-Token-Expiration")
+        )
+        if expiry:
+            self.token_expires_at = expiry
+
     # ---- calls -------------------------------------------------------------
 
     async def probe(self) -> Identity:
@@ -207,6 +219,7 @@ class GitHubClient:
             raise TransientError(f"could not reach {self.api_base}: {exc}") from exc
 
         self._raise_for_status(response)
+        self._note_expiry(response)
 
         raw_scopes = response.headers.get("X-OAuth-Scopes", "")
         scopes = frozenset(s.strip() for s in raw_scopes.split(",") if s.strip())
@@ -231,6 +244,11 @@ class GitHubClient:
     async def poll_notifications(
         self, *, since: str | None = None, last_modified: str | None = None
     ) -> PollResult:
+        """Fetch every page of unread notifications.
+
+        All or nothing: an error on a later page fails the whole poll, so the
+        caller never advances its cursor past notifications it didn't see.
+        """
         params: dict[str, str] = {"all": "false", "per_page": "50"}
         if since:
             params["since"] = since
@@ -240,13 +258,8 @@ class GitHubClient:
             # §4: a 304 does not count against the rate limit.
             headers["If-Modified-Since"] = last_modified
 
-        try:
-            response = await self._client.get(
-                f"{self.api_base}/notifications", params=params, headers=headers
-            )
-        except httpx.HTTPError as exc:
-            raise TransientError(f"notifications request failed: {exc}") from exc
-
+        response = await self._get_notifications(params, headers)
+        self._note_expiry(response)
         poll_interval = _int_header(response, "X-Poll-Interval", default=60)
 
         if response.status_code == 304:
@@ -255,12 +268,39 @@ class GitHubClient:
         self._raise_for_status(response)
 
         payload = response.json() or []
+
+        page = response
+        page_number = 1
+        while "next" in page.links:
+            if page_number == MAX_PAGES:
+                log.warning(
+                    "too many unread notifications, older ones were not read",
+                    extra={"read": len(payload), "max_pages": MAX_PAGES},
+                )
+                break
+            page_number += 1
+            page = await self._get_notifications(
+                {**params, "page": str(page_number)}, {}
+            )
+            self._raise_for_status(page)
+            payload.extend(page.json() or [])
+
         return PollResult(
             notifications=[Notification.from_payload(item) for item in payload],
             poll_interval=poll_interval,
             last_modified=response.headers.get("Last-Modified", last_modified),
             not_modified=False,
         )
+
+    async def _get_notifications(
+        self, params: dict[str, str], headers: dict[str, str]
+    ) -> httpx.Response:
+        try:
+            return await self._client.get(
+                f"{self.api_base}/notifications", params=params, headers=headers
+            )
+        except httpx.HTTPError as exc:
+            raise TransientError(f"notifications request failed: {exc}") from exc
 
     async def get_json(self, url: str) -> dict[str, Any] | None:
         """GET an absolute API URL from a notification payload.
@@ -306,6 +346,20 @@ class GitHubClient:
             if len(batch) < 100:
                 break
         return names
+
+
+def _parse_expiry(raw: str | None) -> datetime | None:
+    """Parse `2026-11-28 12:37:00 UTC`, or the same with a numeric offset."""
+    if not raw:
+        return None
+    try:
+        parsed = datetime.strptime(
+            raw.strip().replace("UTC", "+0000"), "%Y-%m-%d %H:%M:%S %z"
+        )
+    except ValueError:
+        log.warning("unreadable token expiry header", extra={"value": raw})
+        return None
+    return parsed.astimezone(timezone.utc)
 
 
 def _int_header(response: httpx.Response, name: str, *, default: int) -> int:
