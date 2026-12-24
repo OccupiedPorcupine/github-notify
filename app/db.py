@@ -165,6 +165,18 @@ class Database:
         )
         return cur.rowcount > 0
 
+    def last_delivered_at(self, account: str, thread_id: str) -> str | None:
+        """When a message for this thread last reached Telegram.
+
+        Dropped and rejected events have no tg_msg_id, so they don't count.
+        """
+        row = self.conn.execute(
+            "SELECT MAX(sent_at) AS at FROM seen "
+            "WHERE account=? AND thread_id=? AND tg_msg_id IS NOT NULL",
+            (account, thread_id),
+        ).fetchone()
+        return row["at"]
+
     def prune_seen(self, retention_days: int) -> int:
         cutoff = iso(utcnow() - timedelta(days=retention_days))
         cur = self.conn.execute("DELETE FROM seen WHERE sent_at < ?", (cutoff,))

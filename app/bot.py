@@ -272,7 +272,8 @@ class CommandBot:
                 f"error: {escape_html(str(error)[:200])}"
             )
 
-        blocks.append("<i>delivering · outbox and coalescing not built yet</i>")
+        window = self.config.behaviour.coalesce_window_seconds
+        blocks.append(f"<i>delivering · grouping window {window}s</i>")
         return "\n\n".join(blocks)
 
 
