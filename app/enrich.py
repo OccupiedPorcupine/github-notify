@@ -11,6 +11,7 @@ issue produces a title-only message rather than a dropped notification.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 
 from . import github
@@ -20,6 +21,29 @@ log = logging.getLogger("enrich")
 
 # Conclusions that are not worth waking someone up for (§5, ci_filter).
 BORING_CI_CONCLUSIONS = {"success", "skipped", "neutral"}
+
+# No URL to ask and a title we can't read. Forwarded rather than guessed at.
+CI_UNKNOWN = "unknown"
+
+# "<workflow> workflow run[, Attempt #N] <outcome> for <branch> branch". The
+# leading `.*` is greedy so a workflow name that itself contains "workflow run"
+# is skipped; branch names cannot contain spaces, so they can't match at all.
+CI_TITLE_RE = re.compile(r"^.*\bworkflow run(?:, Attempt #\d+)? (?P<rest>.+)$", re.I)
+
+# Title wording -> API conclusion. Not documented by GitHub, so not exhaustive.
+# Longer phrases go first: "failed at startup" also starts with "failed".
+CI_TITLE_OUTCOMES = (
+    ("failed at startup", "startup_failure"),
+    ("startup failure", "startup_failure"),
+    ("failed", "failure"),
+    ("succeeded", "success"),
+    ("cancelled", "cancelled"),
+    ("canceled", "cancelled"),
+    ("skipped", "skipped"),
+    ("neutral", "neutral"),
+    ("timed out", "timed_out"),
+    ("action required", "action_required"),
+)
 
 
 @dataclass
@@ -46,8 +70,22 @@ class Enriched:
         return self.comment_author or self.subject_author
 
 
+def ci_title_outcome(title: str) -> str | None:
+    """Read a run's conclusion from the notification title, if it states one."""
+    match = CI_TITLE_RE.match(title)
+    if not match:
+        return None
+    rest = match.group("rest").lower() + " "
+    for phrase, conclusion in CI_TITLE_OUTCOMES:
+        if rest.startswith(phrase + " "):
+            return conclusion
+    return None
+
+
 def _web_url_fallback(note: Notification) -> str:
     """Construct a browser URL when we could not fetch the real one (§4)."""
+    if note.subject_type == "CheckSuite":
+        return f"https://github.com/{note.repo_full_name}/actions"
     number = note.number
     if number is None:
         return f"https://github.com/{note.repo_full_name}"
@@ -86,6 +124,12 @@ async def enrich(client: GitHubClient, note: Notification) -> Enriched:
             result.ci_conclusion = subject.get("conclusion")
         else:
             result.degraded = True
+
+    if note.subject_type == "CheckSuite" and not result.ci_conclusion:
+        # GitHub normally sends these with no URL; the title is all there is.
+        result.ci_conclusion = ci_title_outcome(note.subject_title)
+        if not result.ci_conclusion and not note.subject_url:
+            result.ci_conclusion = CI_UNKNOWN
 
     if not result.html_url:
         result.html_url = _web_url_fallback(note)

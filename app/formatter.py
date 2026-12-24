@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import prefix as prefix_mod
 from . import summary as summary_mod
 from .config import Account, Behaviour
-from .enrich import Enriched
+from .enrich import CI_UNKNOWN, Enriched, ci_title_outcome
 from .format import TELEGRAM_MAX_CHARS, escape_html
 from .github import Notification
 
@@ -71,6 +71,11 @@ def _state_chip(note: Notification, enriched: Enriched) -> str:
             return "closed"
     elif note.subject_type == "Issue" and enriched.state == "closed":
         return f"closed as {enriched.state_reason}" if enriched.state_reason else "closed"
+    elif note.subject_type == "CheckSuite":
+        # The title normally states the outcome already.
+        conclusion = enriched.ci_conclusion
+        if conclusion not in (None, CI_UNKNOWN, ci_title_outcome(note.subject_title)):
+            return conclusion.replace("_", " ")
     return ""
 
 
