@@ -97,6 +97,7 @@ def build_message(
     enriched: Enriched,
     *,
     now: datetime | None = None,
+    earlier_updates: int = 0,
 ) -> tuple[str, str]:
     """Return (html_message, prefix_tier). Tier is returned so it can be logged."""
     resolved = prefix_mod.resolve(
@@ -140,6 +141,9 @@ def build_message(
     if event and abs(now - event) > EVENT_TIME_GAP:
         local = event.astimezone(_tz(behaviour))
         footer += f" · event {local:%H:%M}"
+    if earlier_updates:
+        plural = "s" if earlier_updates != 1 else ""
+        footer += f" · +{earlier_updates} earlier update{plural}"
     lines.append(f"<i>{escape_html(footer)}</i>")
 
     message = "\n".join(lines)
