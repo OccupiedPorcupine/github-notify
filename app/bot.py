@@ -260,12 +260,15 @@ class CommandBot:
             error = (state["last_error"] if state else None) or "none"
             today = self.db.count_seen_since(name, midnight)
             login = worker.identity.login if worker.identity else "?"
+            expires = worker.client.token_expires_at
+            expiry_line = f"token expires: {iso(expires)}\n" if expires else ""
 
             blocks.append(
                 f"<b>{escape_html(name)}</b> ({escape_html(login)})\n"
                 f"last poll: {escape_html(_ago(last_poll))}\n"
                 f"cursor: {escape_html((state['cursor_ts'] if state else None) or '?')}\n"
                 f"events today: {today}\n"
+                f"{expiry_line}"
                 f"error: {escape_html(str(error)[:200])}"
             )
 

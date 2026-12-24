@@ -1,9 +1,6 @@
-"""github-notify — build step 1: poller + SQLite state, log-only.
+"""github-notify: poll GitHub notifications and deliver them to Telegram.
 
-Nothing is sent to Telegram yet. Every notification that survives filtering is
-logged as a `would_send` record so a day of real traffic tells you the actual
-per-day rate, which is what §5 says should decide the coalesce window and
-whether `subscribed: off` holds.
+One worker per account, plus the Telegram command listener, in one process.
 """
 
 from __future__ import annotations
@@ -35,6 +32,9 @@ LOCK_PATH = os.environ.get("GHN_LOCK", "/data/github-notify.lock")
 # retrying a revoked token faster changes nothing and just fills the log (§9).
 FATAL_RETRY_SECONDS = 900.0
 MAX_BACKOFF_SECONDS = 600.0
+
+# Days before token expiry at which to warn. One message for each.
+EXPIRY_WARNING_DAYS = (7, 1)
 
 # How often to log during a quiet stretch, so silence still proves liveness.
 QUIET_LOG_INTERVAL = timedelta(minutes=15)
@@ -186,6 +186,42 @@ class AccountWorker:
                 "<code>docker compose up -d --force-recreate</code>. "
                 "A plain restart does not reload it."
             )
+        if await self.send_alert(lines):
+            self._alerted_fatal = signature
+
+    async def warn_if_expiring(self) -> None:
+        """Warn ahead of token expiry. Remembered in the database across restarts."""
+        expires = self.client.token_expires_at
+        if expires is None:
+            return
+        remaining = expires - utcnow()
+        due = [d for d in EXPIRY_WARNING_DAYS if remaining <= timedelta(days=d)]
+        if not due:
+            return
+
+        name = self.account.name
+        key = f"expiry_warned:{name}"
+        # Includes the date, so a replacement token gets its own warnings.
+        marker = f"{iso(expires)}/{min(due)}"
+        if self.db.get_meta(key) == marker:
+            return
+
+        lines = [
+            f"<b>GitHub token expires soon</b> ({escape_html(name)})",
+            f"It stops working at {iso(expires)}, and so does this bot.",
+            f"Create a new classic token, set {escape_html(self.account.token_env)} "
+            "in .env, then run "
+            "<code>docker compose up -d --force-recreate</code>.",
+        ]
+        if await self.send_alert(lines):
+            self.db.set_meta(key, marker)
+            log.info(
+                "warned about token expiry",
+                extra={"account": name, "expires_at": iso(expires)},
+            )
+
+    async def send_alert(self, lines: list[str]) -> bool:
+        """Tell the account's chat about a problem with the bot itself."""
         destination = self.account.destination
         try:
             await self.sender.send_message(
@@ -193,13 +229,13 @@ class AccountWorker:
                 clamp("\n".join(lines)),
                 thread_id=destination.thread_id,
             )
-        except telegram.TelegramError as send_exc:
+        except telegram.TelegramError as exc:
             log.warning(
                 "could not deliver the alert, will retry",
-                extra={"account": name, "error": str(send_exc)},
+                extra={"account": self.account.name, "error": str(exc)},
             )
-            return
-        self._alerted_fatal = signature
+            return False
+        return True
 
     def ensure_cursor(self) -> str:
         """§9: first ever run sets the cursor to now. Never backfill cold."""
@@ -307,6 +343,7 @@ class AccountWorker:
                 last_error=None,
             )
             touch_heartbeat()
+            await self.warn_if_expiring()
 
             if utcnow() - last_prune > timedelta(hours=24):
                 pruned = self.db.prune_seen(self.config.behaviour.seen_retention_days)
@@ -493,7 +530,6 @@ async def amain() -> int:
     log.info(
         "starting",
         extra={
-            "mode": "delivering (build step 3)",
             "accounts": [a.name for a in config.accounts],
             "timezone": config.behaviour.timezone,
             "db": db.path,

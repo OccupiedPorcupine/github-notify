@@ -1,6 +1,7 @@
 """GitHub client, against a fake transport."""
 
 import unittest
+from datetime import datetime, timezone
 
 import httpx
 
@@ -64,6 +65,22 @@ class Pagination(ClientCase):
         with self.assertLogs("github", "WARNING"):
             result = await self.client(handler).poll_notifications()
         self.assertEqual(len(result.notifications), github.MAX_PAGES)
+
+
+class TokenExpiry(ClientCase):
+    async def expiry(self, headers: dict) -> datetime | None:
+        client = self.client(lambda _: httpx.Response(304, headers=headers))
+        await client.poll_notifications()
+        return client.token_expires_at
+
+    async def test_header_formats(self) -> None:
+        name = "github-authentication-token-expiration"
+        expected = datetime(2026, 11, 28, 12, 37, tzinfo=timezone.utc)
+        self.assertEqual(await self.expiry({name: "2026-11-28 12:37:00 UTC"}), expected)
+        self.assertEqual(await self.expiry({name: "2026-11-28 20:37:00 +0800"}), expected)
+        self.assertIsNone(await self.expiry({}))
+        with self.assertLogs("github", "WARNING"):
+            self.assertIsNone(await self.expiry({name: "soon"}))
 
 
 if __name__ == "__main__":

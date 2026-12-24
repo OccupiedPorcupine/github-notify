@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -127,6 +128,8 @@ class Identity:
 class GitHubClient:
     def __init__(self, api_base: str, token: str, *, timeout: float = 30.0) -> None:
         self.api_base = api_base.rstrip("/")
+        # From GitHub's response headers. None until known, or if it never expires.
+        self.token_expires_at: datetime | None = None
         self._client = httpx.AsyncClient(
             timeout=timeout,
             headers={
@@ -194,6 +197,13 @@ class GitHubClient:
 
         raise GitHubError(f"GitHub returned {status}: {(response.text or '')[:300]}")
 
+    def _note_expiry(self, response: httpx.Response) -> None:
+        expiry = _parse_expiry(
+            response.headers.get("GitHub-Authentication-Token-Expiration")
+        )
+        if expiry:
+            self.token_expires_at = expiry
+
     # ---- calls -------------------------------------------------------------
 
     async def probe(self) -> Identity:
@@ -209,6 +219,7 @@ class GitHubClient:
             raise TransientError(f"could not reach {self.api_base}: {exc}") from exc
 
         self._raise_for_status(response)
+        self._note_expiry(response)
 
         raw_scopes = response.headers.get("X-OAuth-Scopes", "")
         scopes = frozenset(s.strip() for s in raw_scopes.split(",") if s.strip())
@@ -248,6 +259,7 @@ class GitHubClient:
             headers["If-Modified-Since"] = last_modified
 
         response = await self._get_notifications(params, headers)
+        self._note_expiry(response)
         poll_interval = _int_header(response, "X-Poll-Interval", default=60)
 
         if response.status_code == 304:
@@ -334,6 +346,20 @@ class GitHubClient:
             if len(batch) < 100:
                 break
         return names
+
+
+def _parse_expiry(raw: str | None) -> datetime | None:
+    """Parse `2026-11-28 12:37:00 UTC`, or the same with a numeric offset."""
+    if not raw:
+        return None
+    try:
+        parsed = datetime.strptime(
+            raw.strip().replace("UTC", "+0000"), "%Y-%m-%d %H:%M:%S %z"
+        )
+    except ValueError:
+        log.warning("unreadable token expiry header", extra={"value": raw})
+        return None
+    return parsed.astimezone(timezone.utc)
 
 
 def _int_header(response: httpx.Response, name: str, *, default: int) -> int:
