@@ -47,6 +47,10 @@ A few details that matter in practice:
   than replaying days of history.
 - **Dedupe is per event, not per thread.** A thread's `updated_at` changes on
   every event, so thread id alone would re-send endlessly.
+- **Failed sends are retried.** The cursor stays before the oldest failure until
+  it is delivered.
+- **A rejected token is announced.** You get one Telegram alert, `/status` shows
+  the error, and the bot retries every 15 minutes.
 
 ## Setup
 

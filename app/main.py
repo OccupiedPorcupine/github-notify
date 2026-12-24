@@ -21,6 +21,7 @@ from . import enrich, filters, formatter, github, telegram
 from .bot import CommandBot
 from .config import Account, Config, ConfigError, load_config
 from .db import Database, iso, parse_iso, utcnow
+from .format import clamp, escape_html
 from .github import GitHubClient
 from .logging_setup import setup_logging
 from .telegram import TelegramClient
@@ -91,6 +92,22 @@ class AccountWorker:
         while not stop.is_set():
             try:
                 self.identity = await self.client.probe()
+                if self.identity.rate_limit == 60:
+                    raise github.AuthError(
+                        "rate limit is 60, which means the token is not being "
+                        "read at all — requests are going out unauthenticated "
+                        "(§12 D6)"
+                    )
+            except github.RateLimited as exc:
+                log.warning(
+                    "rate limited during probe",
+                    extra={
+                        "account": self.account.name,
+                        "retry_after": exc.retry_after,
+                    },
+                )
+                await _sleep_or_stop(exc.retry_after, stop)
+                continue
             except github.TransientError as exc:
                 log.warning(
                     "probe failed, retrying",
@@ -100,17 +117,11 @@ class AccountWorker:
                 self.backoff = min(self.backoff * 2, MAX_BACKOFF_SECONDS)
                 continue
             except github.GitHubError as exc:
-                # 401, scope, SSO, org policy. None of these fix themselves.
-                log.error(
-                    "startup probe rejected — fix required",
-                    extra={
-                        "account": self.account.name,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                        "authorize_url": getattr(exc, "authorize_url", None),
-                    },
-                )
-                return False
+                # 401, scope, SSO, org policy. Keep retrying slowly: SSO and org
+                # policy can be fixed on GitHub's side without a restart.
+                await self.report_fatal(exc)
+                await _sleep_or_stop(FATAL_RETRY_SECONDS, stop)
+                continue
 
             self.backoff = 5.0
             missing_recommended = sorted(
@@ -125,13 +136,6 @@ class AccountWorker:
                     "rate_limit": self.identity.rate_limit,
                 },
             )
-            if self.identity.rate_limit == 60:
-                log.error(
-                    "rate limit is 60, which means the token is not being read "
-                    "at all — requests are going out unauthenticated (§12 D6)",
-                    extra={"account": self.account.name},
-                )
-                return False
             if missing_recommended and self.identity.scopes:
                 log.warning(
                     "token lacks `repo`; private issue and comment bodies will "
@@ -143,6 +147,59 @@ class AccountWorker:
                 )
             return True
         return False
+
+    async def report_fatal(self, exc: github.GitHubError) -> None:
+        """Record an error only the operator can fix, and alert the chat once.
+
+        The alert counts as given only when Telegram accepts it, so an outage
+        there means another attempt on the next retry.
+        """
+        name = self.account.name
+        # The row may not exist yet if the very first probe is what failed.
+        self.db.init_state(name, iso(utcnow()))
+        self.db.update_state(name, last_error=str(exc))
+
+        signature = f"{type(exc).__name__}:{exc}"
+        if signature == self._alerted_fatal:
+            return
+
+        authorize_url = getattr(exc, "authorize_url", None)
+        log.error(
+            "GitHub rejected the token or request — needs operator action",
+            extra={
+                "account": name,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "authorize_url": authorize_url,
+            },
+        )
+
+        lines = [
+            f"<b>github-notify stopped forwarding</b> ({escape_html(name)})",
+            escape_html(str(exc)),
+        ]
+        if authorize_url:
+            lines.append(escape_html(authorize_url))
+        if isinstance(exc, (github.AuthError, github.ScopeError)):
+            lines.append(
+                "After updating .env, run "
+                "<code>docker compose up -d --force-recreate</code>. "
+                "A plain restart does not reload it."
+            )
+        destination = self.account.destination
+        try:
+            await self.sender.send_message(
+                destination.chat_id,
+                clamp("\n".join(lines)),
+                thread_id=destination.thread_id,
+            )
+        except telegram.TelegramError as send_exc:
+            log.warning(
+                "could not deliver the alert, will retry",
+                extra={"account": name, "error": str(send_exc)},
+            )
+            return
+        self._alerted_fatal = signature
 
     def ensure_cursor(self) -> str:
         """§9: first ever run sets the cursor to now. Never backfill cold."""
@@ -183,11 +240,7 @@ class AccountWorker:
 
     async def run(self, stop: asyncio.Event) -> None:
         if not await self.probe_until_ready(stop):
-            log.error(
-                "worker stopping — startup probe did not pass",
-                extra={"account": self.account.name},
-            )
-            return
+            return  # shutting down
 
         cursor = self.ensure_cursor()
         state = self.db.get_state(self.account.name)
@@ -225,25 +278,13 @@ class AccountWorker:
                 continue
             except github.GitHubError as exc:
                 # Auth, SSO, scope, org policy. Alert once, then slow-retry.
-                signature = f"{type(exc).__name__}:{exc}"
-                if signature != self._alerted_fatal:
-                    log.error(
-                        "GitHub rejected the poll — needs operator action",
-                        extra={
-                            "account": self.account.name,
-                            "error_type": type(exc).__name__,
-                            "error": str(exc),
-                            "authorize_url": getattr(exc, "authorize_url", None),
-                        },
-                    )
-                    self._alerted_fatal = signature
-                self.db.update_state(self.account.name, last_error=str(exc))
+                await self.report_fatal(exc)
                 await _sleep_or_stop(FATAL_RETRY_SECONDS, stop)
                 continue
 
             self.backoff = 5.0
             self._alerted_fatal = None
-            cursor = await self.handle_result(result, cursor)
+            cursor, failed = await self.handle_result(result, cursor)
 
             # A 304 logs nothing, so a healthy quiet stretch and a wedged poller
             # look identical in the log. Say something occasionally.
@@ -255,7 +296,9 @@ class AccountWorker:
                     extra={"account": self.account.name, "cursor_ts": cursor},
                 )
                 self._last_status_log = utcnow()
-            last_modified = result.last_modified
+            # After a failure the next poll must be unconditional: a 304 would hide
+            # the very notifications that still need delivering.
+            last_modified = None if failed else result.last_modified
             self.db.update_state(
                 self.account.name,
                 last_modified=last_modified or "",
@@ -275,16 +318,21 @@ class AccountWorker:
 
             await _sleep_or_stop(float(result.poll_interval), stop)
 
-    async def handle_result(self, result: github.PollResult, cursor: str) -> str:
+    async def handle_result(
+        self, result: github.PollResult, cursor: str
+    ) -> tuple[str, int]:
+        """Deliver a batch. Returns the next cursor and how many need a retry."""
         if result.not_modified:
             log.debug("304 not modified", extra={"account": self.account.name})
-            return cursor
+            return cursor, 0
 
         sent = 0
         failed = 0
         duplicates = 0
         dropped: Counter[str] = Counter()
-        newest = parse_iso(cursor)
+        previous = parse_iso(cursor)
+        newest = previous
+        oldest_failed = None
 
         for note in result.notifications:
             updated = parse_iso(note.updated_at)
@@ -316,6 +364,8 @@ class AccountWorker:
                 sent += 1
             elif outcome == "failed":
                 failed += 1
+                if updated and (oldest_failed is None or updated < oldest_failed):
+                    oldest_failed = updated
             else:
                 dropped[outcome] += 1
 
@@ -333,7 +383,14 @@ class AccountWorker:
         )
 
         # §9 clock skew: the cursor comes from GitHub's timestamps, not ours.
-        return iso(newest) if newest else cursor
+        if failed:
+            # Stop just short of the oldest failure so the next poll returns it
+            # again. `seen` stops the ones that did send from repeating.
+            if oldest_failed is None:
+                return cursor, failed
+            held = oldest_failed - timedelta(seconds=1)
+            return iso(max(held, previous) if previous else held), failed
+        return (iso(newest) if newest else cursor), 0
 
     async def deliver(self, note: github.Notification) -> str:
         """Enrich → format → send one notification. Returns an outcome label."""
@@ -382,7 +439,7 @@ class AccountWorker:
                 },
             )
             self.db.mark_seen(self.account.name, note.thread_id, note.dedupe_key)
-            return "failed"
+            return "rejected"
         except telegram.TelegramError as exc:
             log.warning(
                 "send failed, will retry next poll",
